@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "flipper-ble"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "btleplug",
  "flipper-core",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "flipper-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -598,10 +598,9 @@ dependencies = [
 
 [[package]]
 name = "flipper-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "prost",
- "prost-build",
  "prost-reflect",
  "serde",
  "serde_json",
@@ -611,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "flipper-usb"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "flipper-core",
  "log",
@@ -729,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "genproto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "prost-build",
 ]

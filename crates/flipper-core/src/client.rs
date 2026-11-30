@@ -215,13 +215,20 @@ impl<T: Transport> Client<T> {
 
     fn take_id(&self) -> u32 {
         // Mirrors the iOS client: wrap to 1 instead of reusing 0 (stream id).
-        self.shared
-            .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                let next = current.wrapping_add(1);
-                Some(if next == 0 { 1 } else { next })
-            })
-            .expect("fetch_update callback always returns Some")
+        let mut current = self.shared.next_id.load(Ordering::Relaxed);
+        loop {
+            let next = current.wrapping_add(1);
+            let next = if next == 0 { 1 } else { next };
+            match self.shared.next_id.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(previous) => return previous,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn frame(id: u32, content: &Content, has_next: bool) -> Vec<u8> {
