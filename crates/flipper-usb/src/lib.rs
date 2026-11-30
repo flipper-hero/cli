@@ -213,7 +213,9 @@ impl Transport for UsbTransport {
         let write_half = Arc::clone(&self.write_half);
         let data = data.to_vec();
         let result = tokio::task::spawn_blocking(move || {
-            let mut guard = write_half.lock().unwrap();
+            let mut guard = write_half
+                .lock()
+                .map_err(|_| Error::Transport("usb write lock poisoned".into()))?;
             guard
                 .write_all(&data)
                 .and_then(|()| guard.flush())
@@ -227,7 +229,10 @@ impl Transport for UsbTransport {
     async fn close(&mut self) {
         self.closed.store(true, Ordering::Relaxed);
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = reader.join();
+            })
+            .await;
         }
     }
 }

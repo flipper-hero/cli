@@ -252,8 +252,9 @@ fn file_app(file: &str) -> Option<App> {
 
 fn file_extension_of(file: &str) -> &str {
     FlipperPath::last_component(file)
-        .rsplit('.')
-        .next()
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, ext)| ext)
         .unwrap_or("")
 }
 
@@ -274,10 +275,10 @@ fn app_for_emulate(file: &str) -> anyhow::Result<App> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let code = run(cli).await;
-    std::process::exit(code);
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 async fn run(cli: Cli) -> i32 {
@@ -310,13 +311,13 @@ async fn dispatch(cli: &Cli) -> anyhow::Result<i32> {
 
     let result: anyhow::Result<i32> = match link {
         Link::Usb(client) => {
-            let result = run_command(&client, cli, json).await;
+            let result = run_command(&client, cli, json, true).await;
             client.stop().await;
             result
         }
         #[cfg(feature = "ble")]
         Link::Ble(client) => {
-            let result = run_command(&client, cli, json).await;
+            let result = run_command(&client, cli, json, false).await;
             client.stop().await;
             result
         }
@@ -328,6 +329,7 @@ async fn run_command<T: Transport>(
     client: &Client<T>,
     cli: &Cli,
     json: bool,
+    is_usb: bool,
 ) -> anyhow::Result<i32> {
     match &cli.command {
         Command::Info => info(client, json).await,
@@ -394,7 +396,7 @@ async fn run_command<T: Transport>(
         } => {
             // The Bad KB app takes over the USB port as a HID keyboard, which
             // ends this session immediately. Warn before doing it.
-            if cli.transport != TransportChoice::Ble {
+            if is_usb {
                 eprintln!(
                     "note: loading Bad KB switches the device's USB to keyboard mode; this CLI connection will drop (use --transport ble to keep the link)"
                 );
@@ -402,7 +404,7 @@ async fn run_command<T: Transport>(
             let load_result = client.load_bad_keyboard_script(file).await;
             match load_result {
                 Ok(()) => {}
-                Err(error) if error_is_link_drop(&error) => {
+                Err(error) if is_usb && error_is_link_drop(&error) => {
                     // Expected over USB: the app opened and took the port.
                     emit(
                         json,
@@ -483,14 +485,12 @@ async fn run_command<T: Transport>(
                 (None, None) => bail!("give the request as an argument or with --file"),
             };
             let answer = client.raw_json(&body).await.context("raw request failed")?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "ok": true, "data": { "responses": answer.lines().map(serde_json::Value::from).collect::<Vec<_>>() } })
-                );
-            } else {
-                println!("{answer}");
-            }
+            let (responses, truncated) = parse_raw_responses(&answer);
+            emit(
+                json,
+                serde_json::json!({ "responses": responses, "truncated": truncated }),
+                format!("{answer}\n"),
+            );
             Ok(EXIT_OK)
         }
         Command::Gpio { action } => gpio(client, action, json).await,
@@ -667,9 +667,17 @@ async fn get<T: Transport>(
         .read_with_limit(path, max_bytes)
         .await
         .context("download failed")?;
-    let destination = out
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from(FlipperPath::last_component(path)));
+    let destination = match out {
+        Some(path) => path.clone(),
+        None => {
+            let normalized = FlipperPath::normalize(path).context("invalid remote path")?;
+            let name = FlipperPath::last_component(&normalized);
+            if name.is_empty() {
+                bail!("cannot infer local filename from {path}; pass an output path");
+            }
+            PathBuf::from(name)
+        }
+    };
     std::fs::write(&destination, &data)
         .with_context(|| format!("writing {} failed", destination.display()))?;
     emit(
@@ -690,10 +698,19 @@ async fn put<T: Transport>(
         std::fs::read(local).with_context(|| format!("reading {} failed", local.display()))?;
     let destination = match remote {
         Some(path) => path.to_owned(),
-        None => FlipperPath::join(
-            "/ext",
-            FlipperPath::last_component(&local.display().to_string()),
-        ),
+        None => {
+            let name = local
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .with_context(|| {
+                    format!(
+                        "{} has no valid UTF-8 filename; pass a remote destination",
+                        local.display()
+                    )
+                })?;
+            FlipperPath::join("/ext", name)
+        }
     };
     eprintln!("uploading {} bytes to {destination}...", data.len());
     client
@@ -723,11 +740,11 @@ async fn emulate<T: Transport>(
 ) -> anyhow::Result<i32> {
     let app = app_for_emulate(file)?;
     client.emulate(app, file).await.context("emulate failed")?;
-    emit(
-        json,
-        serde_json::json!({ "file": file, "app": app.loader_name(), "emulating": true }),
-        format!("emulating {file}; stop with Ctrl-C\n"),
-    );
+    if json {
+        eprintln!("emulating {file} ({}); stop with Ctrl-C", app.loader_name());
+    } else {
+        println!("emulating {file}; stop with Ctrl-C");
+    }
 
     let stopped = async {
         match duration {
@@ -740,18 +757,33 @@ async fn emulate<T: Transport>(
     tokio::select! {
         _ = stopped => {}
         _ = client.closed() => {
-            eprintln!("link lost");
-            return Ok(EXIT_OK);
+            bail!("link lost while emulating {file}");
         }
     }
 
     let _ = client.exit_app().await;
     emit(
         json,
-        serde_json::json!({ "file": file, "emulating": false }),
+        serde_json::json!({ "file": file, "app": app.loader_name(), "emulating": false }),
         format!("stopped emulating {file}\n"),
     );
     Ok(EXIT_OK)
+}
+
+fn parse_raw_responses(answer: &str) -> (Vec<serde_json::Value>, bool) {
+    let mut truncated = false;
+    let mut responses = Vec::new();
+    for line in answer.lines().filter(|line| !line.is_empty()) {
+        if line == "[truncated]" {
+            truncated = true;
+            continue;
+        }
+        responses.push(
+            serde_json::from_str(line)
+                .unwrap_or_else(|_| serde_json::Value::String(line.to_owned())),
+        );
+    }
+    (responses, truncated)
 }
 
 async fn app<T: Transport>(
@@ -908,4 +940,33 @@ async fn gpio<T: Transport>(
         }
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_extension_rejects_extensionless_and_dotfiles() {
+        assert_eq!(file_extension_of("/ext/sub"), "");
+        assert_eq!(file_extension_of("/ext/nfc/.nfc"), "");
+        assert_eq!(file_extension_of("/ext/nfc/card.NFC"), "NFC");
+        assert_eq!(file_extension_of("/ext/dir.sub/file"), "");
+
+        assert!(app_for_transmit("/ext/sub").is_err());
+        assert!(app_for_transmit("/ext/.ir").is_err());
+        assert_eq!(app_for_transmit("/ext/sig.sub").unwrap(), App::SubGhz);
+        assert!(app_for_emulate("/ext/nfc/.nfc").is_err());
+        assert_eq!(app_for_emulate("/ext/nfc/card.nfc").unwrap(), App::Nfc);
+    }
+
+    #[test]
+    fn parses_raw_response_lines_into_json_objects_and_truncation_flag() {
+        let (responses, truncated) =
+            parse_raw_responses("{\"systemPingResponse\":{\"data\":\"AQID\"}}\n[truncated]\n");
+        assert!(truncated);
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0].is_object());
+        assert_eq!(responses[0]["systemPingResponse"]["data"], "AQID");
+    }
 }

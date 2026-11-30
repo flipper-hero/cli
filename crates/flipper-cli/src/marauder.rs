@@ -278,16 +278,22 @@ async fn collect_for(
 ) -> anyhow::Result<Vec<u8>> {
     let mut output = Vec::new();
     let deadline = Instant::now() + duration;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        match timeout(remaining, incoming.recv()).await {
-            Ok(Ok(message)) => append_data(message, &mut output)?,
-            Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
-                bail!("lost {n} Marauder response frames");
+        tokio::select! {
+            biased;
+            _ = &mut ctrl_c => break,
+            recv = timeout(remaining, incoming.recv()) => match recv {
+                Ok(Ok(message)) => append_data(message, &mut output)?,
+                Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
+                    bail!("lost {n} Marauder response frames");
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    bail!("Flipper RPC stream closed during Marauder scan");
+                }
+                Err(_) => break,
             }
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                bail!("Flipper RPC stream closed during Marauder scan");
-            }
-            Err(_) => break,
         }
     }
     Ok(output)
@@ -301,12 +307,26 @@ fn clean_output(bytes: &[u8]) -> String {
     let mut iter = decoded.chars().peekable();
     while let Some(ch) = iter.next() {
         if ch == '\u{1b}' {
-            if iter.next() == Some('[') {
-                for next in iter.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
+            match iter.next() {
+                Some('[') => {
+                    for next in iter.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
                     }
                 }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    while let Some(next) = iter.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && iter.peek() == Some(&'\\') {
+                            iter.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) | None => {}
             }
         } else if ch == '\r' {
             continue;
@@ -358,6 +378,12 @@ mod tests {
     fn serial_output_cannot_change_terminal_state() {
         assert_eq!(clean_output(b"ok\x1b[31m red\x1b[0m\r\n"), "ok red");
         assert_eq!(clean_output(b"SSID\0\x07\n"), "SSID");
+        assert_eq!(
+            clean_output(
+                b"\x1b]0;evil title\x07safe \x1b]2;other\x1b\\text\x1bPignored\x1b\\\x1bc!"
+            ),
+            "safe text!"
+        );
     }
 
     #[test]

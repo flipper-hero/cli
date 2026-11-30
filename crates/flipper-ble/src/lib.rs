@@ -114,10 +114,7 @@ async fn name_of(peripheral: &Peripheral) -> String {
 
 /// Whether this advertisement looks like a Flipper: by advertised service or
 /// by name, mirroring the iOS app's filter.
-async fn is_flipper(peripheral: &Peripheral) -> bool {
-    let Ok(Some(properties)) = peripheral.properties().await else {
-        return false;
-    };
+fn is_flipper_properties(properties: &btleplug::api::PeripheralProperties) -> bool {
     let advertised = uuids::advertised();
     properties
         .services
@@ -129,6 +126,49 @@ async fn is_flipper(peripheral: &Peripheral) -> bool {
             .is_some_and(|name| name.starts_with("Flipper"))
 }
 
+async fn is_flipper(peripheral: &Peripheral) -> bool {
+    let Ok(Some(properties)) = peripheral.properties().await else {
+        return false;
+    };
+    is_flipper_properties(&properties)
+}
+
+async fn scan_peripherals(
+    adapter: &Adapter,
+    duration: Duration,
+) -> std::result::Result<Vec<(Peripheral, DiscoveredFlipper)>, BleError> {
+    adapter
+        .start_scan(ScanFilter::default())
+        .await
+        .map_err(|error| BleError::Btleplug(error.to_string()))?;
+    tokio::time::sleep(duration).await;
+
+    let peripherals_result = adapter.peripherals().await;
+    let _ = adapter.stop_scan().await;
+    let peripherals = peripherals_result.map_err(|error| BleError::Btleplug(error.to_string()))?;
+
+    let mut found = Vec::new();
+    for peripheral in peripherals {
+        let Ok(Some(properties)) = peripheral.properties().await else {
+            continue;
+        };
+        if !is_flipper_properties(&properties) {
+            continue;
+        }
+        let discovered = DiscoveredFlipper {
+            id: format!("{:?}", peripheral.id()),
+            name: properties
+                .local_name
+                .unwrap_or_else(|| "Flipper".to_owned()),
+            rssi: properties.rssi.unwrap_or(i16::MIN),
+            paired: cfg!(target_os = "macos") || pairing_state(&peripheral).await.unwrap_or(true),
+        };
+        found.push((peripheral, discovered));
+    }
+    found.sort_by_key(|(_, flipper)| std::cmp::Reverse(flipper.rssi));
+    Ok(found)
+}
+
 /// Scans for Flippers for `duration` and returns the ones found, strongest
 /// signal first. No filter is passed to the stack: BlueZ merges scan filters
 /// across all D-Bus clients and can drop advertisement types, so post-filter
@@ -137,38 +177,9 @@ pub async fn scan(
     adapter: &Adapter,
     duration: Duration,
 ) -> std::result::Result<Vec<DiscoveredFlipper>, BleError> {
-    adapter
-        .start_scan(ScanFilter::default())
+    scan_peripherals(adapter, duration)
         .await
-        .map_err(|error| BleError::Btleplug(error.to_string()))?;
-    tokio::time::sleep(duration).await;
-
-    let mut found: Vec<DiscoveredFlipper> = Vec::new();
-    let peripherals = adapter
-        .peripherals()
-        .await
-        .map_err(|error| BleError::Btleplug(error.to_string()))?;
-    for peripheral in peripherals {
-        if !is_flipper(&peripheral).await {
-            continue;
-        }
-        let properties = peripheral
-            .properties()
-            .await
-            .ok()
-            .flatten()
-            .ok_or(BleError::NotFound)?;
-        found.push(DiscoveredFlipper {
-            id: format!("{:?}", peripheral.id()),
-            name: properties
-                .local_name
-                .unwrap_or_else(|| "Flipper".to_owned()),
-            rssi: properties.rssi.unwrap_or(i16::MIN),
-            paired: cfg!(target_os = "macos") || pairing_state(&peripheral).await.unwrap_or(true),
-        });
-    }
-    found.sort_by_key(|f| std::cmp::Reverse(f.rssi));
-    Ok(found)
+        .map(|found| found.into_iter().map(|(_, flipper)| flipper).collect())
 }
 
 /// One connected Flipper over Bluetooth LE.
@@ -178,6 +189,7 @@ pub struct BleTransport {
     rx: mpsc::Receiver<Vec<u8>>,
     flow: std::sync::Arc<FlowControl>,
     write_limit: usize,
+    notify_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl BleTransport {
@@ -189,13 +201,12 @@ impl BleTransport {
     ) -> std::result::Result<Self, BleError> {
         let peripheral = match id {
             Some(id) => find_by_id(adapter, id).await?,
-            None => {
-                let found = scan(adapter, Duration::from_secs(4)).await?;
-                let Some(first) = found.first() else {
-                    return Err(BleError::NotFound);
-                };
-                find_by_id(adapter, &first.id).await?
-            }
+            None => scan_peripherals(adapter, Duration::from_secs(4))
+                .await?
+                .into_iter()
+                .next()
+                .map(|(peripheral, _)| peripheral)
+                .ok_or(BleError::NotFound)?,
         };
 
         #[cfg(target_os = "linux")]
@@ -263,17 +274,28 @@ impl BleTransport {
         let flow = std::sync::Arc::new(FlowControl::default());
         let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
 
-        let notifications = peripheral
+        let mut notifications = peripheral
             .notifications()
             .await
             .map_err(|error| BleError::Btleplug(error.to_string()))?;
+
+        // Read the initial buffer credit directly when possible; fall back to
+        // a conservative default if the characteristic does not respond yet.
+        let initial_credit = match peripheral.read(&flow_char).await {
+            Ok(bytes) if bytes.len() >= 4 => {
+                i64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            }
+            _ => 512,
+        };
+        flow.seed(initial_credit).await;
+
         let notify_flow = std::sync::Arc::clone(&flow);
-        tokio::spawn(notifications.for_each(move |notification| {
-            let tx = tx.clone();
-            let flow = std::sync::Arc::clone(&notify_flow);
-            async move {
+        let notify_task = tokio::spawn(async move {
+            while let Some(notification) = notifications.next().await {
                 if notification.uuid == read_uuid {
-                    let _ = tx.send(notification.value).await;
+                    if tx.send(notification.value).await.is_err() {
+                        break;
+                    }
                 } else if notification.uuid == flow_uuid && notification.value.len() >= 4 {
                     let free = u32::from_be_bytes([
                         notification.value[0],
@@ -281,15 +303,11 @@ impl BleTransport {
                         notification.value[2],
                         notification.value[3],
                     ]);
-                    flow.update(free).await;
+                    notify_flow.update(free).await;
                 }
             }
-        }));
-
-        // The first flow-control report arrives as a notification; until then
-        // assume the documented ~1000-byte session buffer so small requests go
-        // out without waiting.
-        flow.seed(512).await;
+            notify_flow.close().await;
+        });
 
         // One GATT write carries at most MTU-3 ATT payload bytes; floor at 20
         // like the iOS client when the platform does not report a real MTU.
@@ -302,16 +320,26 @@ impl BleTransport {
             rx,
             flow,
             write_limit,
+            notify_task: Some(notify_task),
         })
     }
 
     pub async fn disconnect(&self) {
+        self.flow.close().await;
         let _ = self.peripheral.disconnect().await;
     }
 
     /// ATT payload bytes we may put in one write.
     fn chunk_limit(&self) -> usize {
         self.write_limit
+    }
+}
+
+impl Drop for BleTransport {
+    fn drop(&mut self) {
+        if let Some(task) = self.notify_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -332,11 +360,13 @@ async fn find_by_id(adapter: &Adapter, id: &str) -> std::result::Result<Peripher
     // already-known peripheral matches without it.
     let _ = adapter.start_scan(ScanFilter::default()).await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let peripherals = adapter
-        .peripherals()
-        .await
-        .map_err(|error| BleError::Btleplug(error.to_string()))?;
+    let peripherals_result = adapter.peripherals().await;
+    let _ = adapter.stop_scan().await;
+    let peripherals = peripherals_result.map_err(|error| BleError::Btleplug(error.to_string()))?;
     for peripheral in peripherals {
+        if !is_flipper(&peripheral).await {
+            continue;
+        }
         if format!("{:?}", peripheral.id()) == id || name_of(&peripheral).await == id {
             return Ok(peripheral);
         }
@@ -365,7 +395,7 @@ impl Transport for BleTransport {
         let limit = self.chunk_limit();
         let mut offset = 0;
         while offset < data.len() {
-            let granted = self.flow.reserve((data.len() - offset).min(limit)).await;
+            let granted = self.flow.reserve((data.len() - offset).min(limit)).await?;
             let chunk = &data[offset..offset + granted];
             self.peripheral
                 .write(&self.write_char, chunk, WriteType::WithResponse)
@@ -377,6 +407,10 @@ impl Transport for BleTransport {
     }
 
     async fn close(&mut self) {
+        self.flow.close().await;
+        if let Some(task) = self.notify_task.take() {
+            task.abort();
+        }
         let _ = self.peripheral.disconnect().await;
     }
 }

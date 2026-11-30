@@ -381,3 +381,59 @@ async fn raw_json_ping_round_trip() {
     assert!(answer.contains("systemPingResponse"), "got: {answer}");
     assert!(answer.contains("AQIDBA=="));
 }
+
+#[tokio::test]
+async fn emulate_and_bad_keyboard_reject_missing_extensions_dotfiles_and_directories() {
+    let (client, sim) = connected().await;
+    sim.put_dir("/ext/nfc");
+    sim.put_dir("/ext/nfc/dir.nfc");
+    sim.put_dir("/ext/badusb/dir.txt");
+    sim.put_file("/ext/nfc/.nfc", b"dotfile");
+    sim.put_file("/ext/nfc/sub", b"noext");
+    sim.put_file("/ext/badusb/.txt", b"dotfile");
+    sim.put_file("/ext/badusb/txt", b"noext");
+
+    for path in ["/ext/nfc/sub", "/ext/nfc/.nfc", "/ext/nfc/dir.nfc"] {
+        assert!(
+            matches!(
+                client.emulate(App::Nfc, path).await,
+                Err(Error::InvalidPath(_))
+            ),
+            "expected InvalidPath for emulate({path})"
+        );
+    }
+    for path in ["/ext/badusb/txt", "/ext/badusb/.txt", "/ext/badusb/dir.txt"] {
+        assert!(
+            matches!(
+                client.load_bad_keyboard_script(path).await,
+                Err(Error::InvalidPath(_))
+            ),
+            "expected InvalidPath for load_bad_keyboard_script({path})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn raw_json_strips_reserved_fields_and_truncates_cleanly() {
+    let (client, sim) = connected().await;
+    let answer = client
+        .raw_json(
+            r#"{"content":{"commandId":777,"commandStatus":"ERROR","hasNext":true,"systemPingRequest":{"data":"AQIDBA=="}}}"#,
+        )
+        .await
+        .unwrap();
+    assert!(answer.contains("systemPingResponse"), "got: {answer}");
+
+    let big = "a".repeat(20_000);
+    sim.put_file("/ext/big.txt", big.as_bytes());
+    let truncated = client
+        .raw_json(r#"{"storageReadRequest":{"path":"/ext/big.txt"}}"#)
+        .await
+        .unwrap();
+    assert!(
+        truncated.ends_with("[truncated]"),
+        "got tail: {}",
+        &truncated[truncated.len().saturating_sub(40)..]
+    );
+    assert!(!truncated.starts_with("\n[truncated]"));
+}

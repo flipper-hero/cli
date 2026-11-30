@@ -44,6 +44,12 @@ pub enum App {
     BadKeyboard,
 }
 
+fn has_extension(path: &str, expected: &str) -> bool {
+    FlipperPath::last_component(path)
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case(expected))
+}
+
 impl App {
     pub fn loader_name(self) -> &'static str {
         match self {
@@ -475,18 +481,20 @@ impl<T: crate::client::Transport> Client<T> {
     /// [`exit_app`](Self::exit_app) afterwards.
     async fn open_in_rpc_mode(&self, app: App, path: &str) -> Result<()> {
         let normalized = FlipperPath::normalize(path)?;
-        if !normalized
-            .rsplit('.')
-            .next()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(app.file_extension()))
-        {
+        if !has_extension(&normalized, app.file_extension()) {
             return Err(Error::InvalidPath(format!(
                 "{} expects a .{} file",
                 app.loader_name(),
                 app.file_extension()
             )));
         }
-        self.stat(&normalized).await?; // fails early if the file is missing
+        let entry = self.stat(&normalized).await?; // fails early if the file is missing
+        if entry.is_directory {
+            return Err(Error::InvalidPath(format!(
+                "{} expects a file, not a directory",
+                app.loader_name()
+            )));
+        }
 
         let start = pb::app::StartRequest {
             name: app.loader_name().to_owned(),
@@ -619,7 +627,20 @@ impl<T: crate::client::Transport> Client<T> {
     /// do not automate.
     pub async fn load_bad_keyboard_script(&self, path: &str) -> Result<()> {
         let normalized = FlipperPath::normalize(path)?;
-        self.stat(&normalized).await?;
+        if !has_extension(&normalized, App::BadKeyboard.file_extension()) {
+            return Err(Error::InvalidPath(format!(
+                "{} expects a .{} file",
+                App::BadKeyboard.loader_name(),
+                App::BadKeyboard.file_extension()
+            )));
+        }
+        let entry = self.stat(&normalized).await?;
+        if entry.is_directory {
+            return Err(Error::InvalidPath(format!(
+                "{} expects a file, not a directory",
+                App::BadKeyboard.loader_name()
+            )));
+        }
         let start = pb::app::StartRequest {
             name: App::BadKeyboard.loader_name().to_owned(),
             args: normalized,

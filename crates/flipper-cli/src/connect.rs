@@ -53,18 +53,25 @@ impl Link {
             #[cfg(not(feature = "ble"))]
             TransportChoice::Ble => Err(no_ble()),
             TransportChoice::Auto => {
-                if flipper_usb::find_port(options.port.as_deref()).is_ok() {
-                    match Self::usb_client_retried(options).await {
+                match flipper_usb::find_port(options.port.as_deref()) {
+                    Ok(_) => match Self::usb_client_retried(options).await {
                         Ok(client) => return Ok(Self::Usb(client)),
                         Err(error) => {
+                            #[cfg(feature = "ble")]
                             eprintln!("usb connect failed ({error:#}); trying bluetooth");
+                            #[cfg(not(feature = "ble"))]
+                            return Err(error);
                         }
+                    },
+                    Err(error) => {
+                        #[cfg(not(feature = "ble"))]
+                        return Err(anyhow::anyhow!("{error}"));
+                        #[cfg(feature = "ble")]
+                        let _ = error;
                     }
                 }
                 #[cfg(feature = "ble")]
                 return Ok(Self::Ble(Self::ble_client_retried(options).await?));
-                #[cfg(not(feature = "ble"))]
-                Err(no_ble())
             }
         }
     }

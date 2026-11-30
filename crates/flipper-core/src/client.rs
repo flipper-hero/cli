@@ -49,10 +49,53 @@ struct WriteRequest {
 }
 
 struct Shared {
-    pending: Mutex<HashMap<u32, PendingEntry>>,
+    pending: std::sync::Mutex<HashMap<u32, PendingEntry>>,
     next_id: AtomicU32,
     unsolicited_tx: broadcast::Sender<Main>,
     shutdown: watch::Sender<bool>,
+}
+
+fn lock_pending(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u32, PendingEntry>> {
+    shared
+        .pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct PendingGuard<'a> {
+    shared: &'a Shared,
+    ids: Vec<u32>,
+}
+
+impl<'a> PendingGuard<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        Self {
+            shared,
+            ids: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, id: u32) {
+        self.ids.push(id);
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut pending = lock_pending(self.shared);
+        for id in self.ids.drain(..) {
+            if let Some(entry) = pending.remove(&id) {
+                let _ = entry.tx.send(Err(Error::Cancelled));
+            }
+        }
+    }
 }
 
 /// Result of one RPC exchange. Response parts arrive in order; a request with
@@ -76,7 +119,7 @@ impl<T: Transport> Client<T> {
         let (unsolicited_tx, _) = broadcast::channel(64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
-            pending: Mutex::new(HashMap::new()),
+            pending: std::sync::Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
             unsolicited_tx,
             shutdown: shutdown_tx,
@@ -114,8 +157,11 @@ impl<T: Transport> Client<T> {
                 }
             }
             let _ = reader_shared.shutdown.send(true);
-            for (_, entry) in reader_shared.pending.lock().await.drain() {
-                let _ = entry.tx.send(Err(Error::NotConnected));
+            {
+                let mut pending = lock_pending(&reader_shared);
+                for (_, entry) in pending.drain() {
+                    let _ = entry.tx.send(Err(Error::NotConnected));
+                }
             }
             write_rx.close();
             while let Some(request) = write_rx.recv().await {
@@ -169,13 +215,13 @@ impl<T: Transport> Client<T> {
 
     fn take_id(&self) -> u32 {
         // Mirrors the iOS client: wrap to 1 instead of reusing 0 (stream id).
-        loop {
-            let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-            if id != u32::MAX {
-                return id;
-            }
-            self.shared.next_id.store(1, Ordering::Relaxed);
-        }
+        self.shared
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                let next = current.wrapping_add(1);
+                Some(if next == 0 { 1 } else { next })
+            })
+            .expect("fetch_update callback always returns Some")
     }
 
     fn frame(id: u32, content: &Content, has_next: bool) -> Vec<u8> {
@@ -189,7 +235,7 @@ impl<T: Transport> Client<T> {
 
     async fn dispatch(shared: &Shared, message: Main) {
         let id = message.command_id;
-        let mut pending = shared.pending.lock().await;
+        let mut pending = lock_pending(shared);
         match pending.remove(&id) {
             Some(mut entry) => {
                 if message.command_status() != CommandStatus::Ok {
@@ -227,16 +273,18 @@ impl<T: Transport> Client<T> {
         timeout: Option<Duration>,
         progress: Option<Progress<'_>>,
     ) -> Result<Response> {
-        assert!(
-            !contents.is_empty(),
-            "at least one request message is required"
-        );
+        if contents.is_empty() {
+            return Err(Error::Encode(
+                "at least one request message is required".into(),
+            ));
+        }
         let _guard = self.call_lock.lock().await;
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = self.take_id();
+        let mut pending_guard = PendingGuard::new(&self.shared);
         {
-            let mut pending = self.shared.pending.lock().await;
+            let mut pending = lock_pending(&self.shared);
             if *self.shared.shutdown.borrow() {
                 return Err(Error::NotConnected);
             }
@@ -247,6 +295,7 @@ impl<T: Transport> Client<T> {
                     tx,
                 },
             );
+            pending_guard.push(id);
         }
 
         let total = contents.len();
@@ -275,23 +324,23 @@ impl<T: Transport> Client<T> {
             }
         }
         if let Err(error) = send_result {
-            Self::remove_pending(&self.shared, id).await;
+            drop(pending_guard);
             return Err(error);
         }
 
         match tokio::time::timeout(timeout.unwrap_or(self.default_timeout), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_recv)) => Err(Error::NotConnected),
+            Ok(Ok(result)) => {
+                pending_guard.clear();
+                result
+            }
+            Ok(Err(_recv)) => {
+                pending_guard.clear();
+                Err(Error::NotConnected)
+            }
             Err(_elapsed) => {
-                Self::remove_pending(&self.shared, id).await;
+                drop(pending_guard);
                 Err(Error::Timeout)
             }
-        }
-    }
-
-    async fn remove_pending(shared: &Shared, id: u32) {
-        if let Some(entry) = shared.pending.lock().await.remove(&id) {
-            let _ = entry.tx.send(Err(Error::Cancelled));
         }
     }
 
@@ -307,33 +356,36 @@ impl<T: Transport> Client<T> {
         contents: Vec<Content>,
         timeout: Option<Duration>,
     ) -> Result<()> {
-        assert!(
-            !contents.is_empty(),
-            "at least one request message is required"
-        );
-        let _guard = self.call_lock.lock().await;
-        if *self.shared.shutdown.borrow() {
-            return Err(Error::NotConnected);
+        if contents.is_empty() {
+            return Err(Error::Encode(
+                "at least one request message is required".into(),
+            ));
         }
+        let _guard = self.call_lock.lock().await;
 
         let limit = timeout.unwrap_or(self.default_timeout);
-        let mut ids = Vec::with_capacity(contents.len());
+        let mut pending_guard = PendingGuard::new(&self.shared);
         let mut rxs = Vec::with_capacity(contents.len());
         let mut data = Vec::new();
-        for content in &contents {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let id = self.take_id();
-            data.extend_from_slice(&Self::frame(id, content, false));
-            let mut pending = self.shared.pending.lock().await;
-            pending.insert(
-                id,
-                PendingEntry {
-                    parts: Vec::new(),
-                    tx,
-                },
-            );
-            ids.push(id);
-            rxs.push(rx);
+        {
+            let mut pending = lock_pending(&self.shared);
+            if *self.shared.shutdown.borrow() {
+                return Err(Error::NotConnected);
+            }
+            for content in &contents {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let id = self.take_id();
+                data.extend_from_slice(&Self::frame(id, content, false));
+                pending.insert(
+                    id,
+                    PendingEntry {
+                        parts: Vec::new(),
+                        tx,
+                    },
+                );
+                pending_guard.push(id);
+                rxs.push(rx);
+            }
         }
 
         let write_result = async {
@@ -349,9 +401,7 @@ impl<T: Transport> Client<T> {
         }
         .await;
         if let Err(error) = write_result {
-            for id in ids {
-                Self::remove_pending(&self.shared, id).await;
-            }
+            drop(pending_guard);
             return Err(error);
         }
 
@@ -366,15 +416,17 @@ impl<T: Transport> Client<T> {
                     result = Err(error);
                     break;
                 }
-                Ok(Err(_)) | Err(_) => {
+                Ok(Err(_closed)) => {
+                    result = Err(Error::NotConnected);
+                    break;
+                }
+                Err(_elapsed) => {
                     result = Err(Error::Timeout);
                     break;
                 }
             }
         }
-        for id in ids {
-            Self::remove_pending(&self.shared, id).await;
-        }
+        drop(pending_guard);
         result
     }
 }
@@ -385,33 +437,56 @@ impl<T: Transport> Drop for Client<T> {
     }
 }
 
+#[derive(Default)]
+struct FlowState {
+    free: i64,
+    closed: bool,
+}
+
 /// Waits until at least `want` bytes of flow-control credit are available and
 /// grants up to `want` of them. Shared between the flow-control notification
 /// handler and the writer in the BLE transport.
 #[derive(Default)]
 pub struct FlowControl {
-    free: Mutex<i64>,
+    state: std::sync::Mutex<FlowState>,
     updated: Notify,
 }
 
 impl FlowControl {
     /// A new credit report from the device (big-endian UInt32 of free bytes).
     pub async fn update(&self, free_bytes: u32) {
-        *self.free.lock().await = i64::from(free_bytes);
-        self.updated.notify_waiters();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.free = i64::from(free_bytes);
+        }
+        if free_bytes > 0 {
+            self.updated.notify_waiters();
+        }
     }
 
-    /// Reserves between 1 and `want` bytes, waiting for credit as needed.
-    pub async fn reserve(&self, want: usize) -> usize {
+    /// Reserves between 1 and `want` bytes (or 0 when `want == 0`), waiting for
+    /// credit as needed until either credit is available or the link closes.
+    pub async fn reserve(&self, want: usize) -> Result<usize> {
+        if want == 0 {
+            return Ok(0);
+        }
         loop {
             let notified = self.updated.notified();
-            let mut free = self.free.lock().await;
-            if *free > 0 {
-                let granted = (*free).min(want as i64) as usize;
-                *free -= granted as i64;
-                return granted;
+            tokio::pin!(notified);
+            // Register the waiter before inspecting state so concurrent
+            // updates cannot slip past between check and `.await`.
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed {
+                    return Err(Error::NotConnected);
+                }
+                if state.free > 0 {
+                    let granted = state.free.min(want as i64) as usize;
+                    state.free -= granted as i64;
+                    return Ok(granted);
+                }
             }
-            drop(free);
             notified.await;
         }
     }
@@ -419,7 +494,154 @@ impl FlowControl {
     /// Starts with unknown credit; transports seed this from the first
     /// notification or a conservative default.
     pub async fn seed(&self, free_bytes: i64) {
-        *self.free.lock().await = free_bytes;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.free = free_bytes;
+        }
+        if free_bytes > 0 {
+            self.updated.notify_waiters();
+        }
+    }
+
+    /// Wakes all waiting writers with [`Error::NotConnected`] when the BLE link ends.
+    pub async fn close(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+        }
         self.updated.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyTransport {
+        tx: mpsc::Sender<Vec<u8>>,
+        rx: mpsc::Receiver<Vec<u8>>,
+    }
+
+    impl Transport for DummyTransport {
+        async fn recv(&mut self) -> Result<Vec<u8>> {
+            self.rx.recv().await.ok_or(Error::NotConnected)
+        }
+
+        async fn send(&mut self, data: &[u8]) -> Result<()> {
+            self.tx
+                .send(data.to_vec())
+                .await
+                .map_err(|_| Error::NotConnected)
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn flow_control_handles_zero_updates_concurrent_notify_and_close() {
+        let flow = Arc::new(FlowControl::default());
+        assert_eq!(flow.reserve(0).await.unwrap(), 0);
+
+        flow.update(0).await;
+        let waiter = {
+            let flow = Arc::clone(&flow);
+            tokio::spawn(async move { flow.reserve(10).await })
+        };
+        tokio::task::yield_now().await;
+        flow.update(4).await;
+        assert_eq!(waiter.await.unwrap().unwrap(), 4);
+
+        let closed_waiter = {
+            let flow = Arc::clone(&flow);
+            tokio::spawn(async move { flow.reserve(10).await })
+        };
+        tokio::task::yield_now().await;
+        flow.close().await;
+        assert!(matches!(
+            closed_waiter.await.unwrap(),
+            Err(Error::NotConnected)
+        ));
+        assert!(matches!(flow.reserve(1).await, Err(Error::NotConnected)));
+    }
+
+    #[tokio::test]
+    async fn take_id_wraps_past_u32_max_without_zero() {
+        let (_out_tx, out_rx) = mpsc::channel(4);
+        let (in_tx, _in_rx) = mpsc::channel(4);
+        let client = Client::start(
+            DummyTransport {
+                tx: in_tx,
+                rx: out_rx,
+            },
+            Duration::from_secs(1),
+        );
+        client.shared.next_id.store(u32::MAX - 1, Ordering::Relaxed);
+        assert_eq!(client.take_id(), u32::MAX - 1);
+        assert_eq!(client.take_id(), u32::MAX);
+        assert_eq!(client.take_id(), 1);
+        assert_eq!(client.take_id(), 2);
+        client.stop().await;
+    }
+
+    #[tokio::test]
+    async fn empty_calls_return_encode_error() {
+        let (_out_tx, out_rx) = mpsc::channel(4);
+        let (in_tx, _in_rx) = mpsc::channel(4);
+        let client = Client::start(
+            DummyTransport {
+                tx: in_tx,
+                rx: out_rx,
+            },
+            Duration::from_secs(1),
+        );
+        assert!(matches!(client.call(vec![]).await, Err(Error::Encode(_))));
+        assert!(matches!(
+            client.call_pipelined(vec![]).await,
+            Err(Error::Encode(_))
+        ));
+        client.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_call_maps_link_drop_to_not_connected() {
+        let (in_tx, in_rx) = mpsc::channel(4);
+        let (_out_tx, mut out_rx) = mpsc::channel(4);
+        let client = Client::start(
+            DummyTransport {
+                tx: _out_tx,
+                rx: in_rx,
+            },
+            Duration::from_secs(5),
+        );
+        let task = tokio::spawn(async move {
+            client
+                .call_pipelined(vec![Content::SystemPingRequest(Default::default())])
+                .await
+        });
+        let _written = out_rx.recv().await.unwrap();
+        drop(in_tx);
+        assert!(matches!(task.await.unwrap(), Err(Error::NotConnected)));
+    }
+
+    #[tokio::test]
+    async fn dropped_in_flight_call_cleans_up_pending() {
+        let (_in_tx, in_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let client = Client::start(
+            DummyTransport {
+                tx: out_tx,
+                rx: in_rx,
+            },
+            Duration::from_secs(5),
+        );
+        {
+            let fut = client.call(vec![Content::SystemPingRequest(Default::default())]);
+            tokio::select! {
+                _ = fut => panic!("silent transport cannot answer"),
+                _ = out_rx.recv() => {}
+            }
+        }
+        assert!(lock_pending(&client.shared).is_empty());
+        client.stop().await;
     }
 }

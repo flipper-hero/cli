@@ -68,6 +68,10 @@ impl FlipperScreenFrame {
 
     /// Pixel as it appears to the user, honoring the orientation.
     pub fn pixel(&self, x: usize, y: usize) -> bool {
+        let (dw, dh) = self.orientation.display_size();
+        if x >= dw || y >= dh {
+            return false;
+        }
         let (w, h) = (WIDTH, HEIGHT);
         match self.orientation {
             Orientation::Normal => self.raw_pixel(x, y),
@@ -166,5 +170,32 @@ impl FlipperKey {
             "back" => Self::Back,
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_out_of_bounds_never_panics_for_any_orientation() {
+        let buffer = vec![0xFF; WIDTH * HEIGHT / 8];
+        for orientation in [
+            Orientation::Normal,
+            Orientation::Flipped,
+            Orientation::Vertical,
+            Orientation::VerticalFlipped,
+        ] {
+            let frame = FlipperScreenFrame {
+                buffer: buffer.clone(),
+                orientation,
+            };
+            let (dw, dh) = orientation.display_size();
+            assert!(!frame.pixel(dw, 0));
+            assert!(!frame.pixel(0, dh));
+            assert!(!frame.pixel(usize::MAX, usize::MAX));
+            assert!(frame.pixel(0, 0));
+            assert!(frame.pixel(dw - 1, dh - 1));
+        }
     }
 }
