@@ -26,6 +26,10 @@ use futures::StreamExt;
 use thiserror::Error as ThisError;
 use tokio::sync::mpsc;
 
+pub mod pm5;
+
+pub use pm5::{pm5_adapter, scan_pm5, DiscoveredPm5, Pm5BleTransport};
+
 /// GATT identity of the Flipper serial service (`furi_hal_bt_serial`).
 pub mod uuids {
     use uuid::Uuid;

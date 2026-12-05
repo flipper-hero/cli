@@ -159,10 +159,16 @@ flipper update MANIFEST            stage an update package, reboot into the upda
 flipper raw '{"content":{...}}'    raw protobuf RPC as JSON (proto3 mapping)
 flipper gpio set|read|write PIN    header pins
 flipper marauder commands|list|stations|ssids|scan|sniff|attack|stop
+flipper pm5 ports|scan|info|battery|tune|alert|rgb|bwm|hf14a
 ```
 
 Global flags: `--json`, `--transport auto|usb|ble`, `--device ID` (Bluetooth id
 or name from `scan`), `--port PATH` (USB device path), `--timeout SECONDS`.
+PM5 flags (under `flipper pm5`): `--pm5-transport auto|usb|ble|tcp|flipper`,
+`--pm5-port PATH`, `--pm5-device ID`, `--host IP[:PORT]`. Use
+`--pm5-transport flipper` (requires [`firmware/pm5_bridge/`](firmware/pm5_bridge/README.md)
+installed at `/ext/apps/GPIO/pm5_bridge.fap`) to reach a Proxmark 5 via the
+Flipper Zero CEP transfer module and side USB-C cable over Flipper USB or BLE.
 
 ### Marauder board over the Flipper GPIO header
 
@@ -267,9 +273,9 @@ Layout:
 
 | Path | What |
 |---|---|
-| `crates/flipper-core` | framing, RPC client, device API, screen rendering, raw JSON — transport-agnostic |
-| `crates/flipper-usb` | CDC-ACM serial transport (0483:5740), `start_rpc_session` dance |
-| `crates/flipper-ble` | btleplug transport, flow-control credits, BlueZ pairing shim for Linux |
+| `crates/flipper-core` | framing, Flipper RPC + PM5 NG protocol, TCP transport, device API |
+| `crates/flipper-usb` | CDC-ACM serial transports for Flipper (`0483:5740`) and PM5 (`9AC4:4B8F`) |
+| `crates/flipper-ble` | btleplug BLE transports for Flipper (flow credits) and PM5 BWM (`0xAE86`/`0xAE88`) |
 | `crates/flipper-cli` | the `flipper` binary |
 | `crates/genproto` | regenerates `flipper-core/src/pb` from `protos/` |
 | `skills/flipper` | agent skill: how to drive the CLI, for Claude Code and friends |

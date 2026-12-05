@@ -13,6 +13,7 @@ pub mod client;
 pub mod error;
 pub mod frame;
 pub mod path;
+pub mod pm5;
 pub mod raw;
 pub mod screen;
 pub mod varint;

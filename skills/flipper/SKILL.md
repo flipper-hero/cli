@@ -34,6 +34,7 @@ a device is attached.
 | See the screen | `flipper screen --ascii` (text art) or `screen out.png` |
 | Press a button | `flipper press ok` (keys: up down left right ok back, `--long`) |
 | Marauder board | `flipper marauder commands`, `scan --duration 10`, `list`, `stations`, `ssids`, `sniff beacon --duration 5` |
+| Proxmark 5 | `flipper pm5 info`, `battery`, `tune`, `scan`, `bwm wifi-up --ssid ... --pwd ...`, `--pm5-transport flipper`, `hf14a --save-to-flipper /ext/nfc/badge.nfc` |
 | Everything else | `flipper raw '{"content":{"systemGetDatetimeRequest":{}}}'` |
 
 `flipper raw` reaches the device's entire protobuf surface: proto3 JSON

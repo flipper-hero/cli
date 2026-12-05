@@ -5,6 +5,7 @@
 mod connect;
 mod marauder;
 mod output;
+mod pm5;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -175,6 +176,8 @@ enum Command {
         #[command(subcommand)]
         action: marauder::MarauderAction,
     },
+    /// Drive a Proxmark 5 over USB, BWM Bluetooth LE, BWM Wi-Fi TCP, or the Flipper CEP bridge.
+    Pm5(pm5::Pm5Args),
 }
 
 #[derive(Subcommand)]
@@ -298,10 +301,11 @@ async fn dispatch(cli: &Cli) -> anyhow::Result<i32> {
         timeout: Duration::from_secs(cli.timeout),
     };
 
-    // Commands that do not need a connection.
+    // Commands that do not need a Flipper connection (or manage their own PM5 connection).
     match &cli.command {
         Command::Scan { duration } => return scan(Duration::from_secs(*duration), json).await,
         Command::Ports => return ports(json),
+        Command::Pm5(pm5_args) => return pm5::run(pm5_args, &options, json).await,
         _ => {}
     }
 
@@ -495,7 +499,9 @@ async fn run_command<T: Transport>(
         }
         Command::Gpio { action } => gpio(client, action, json).await,
         Command::Marauder { action } => marauder::run(client, action, json).await,
-        Command::Scan { .. } | Command::Ports => unreachable!("handled without a connection"),
+        Command::Scan { .. } | Command::Ports | Command::Pm5(_) => {
+            unreachable!("handled without a Flipper connection")
+        }
     }
 }
 

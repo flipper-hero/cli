@@ -18,6 +18,10 @@ use serialport::SerialPort as _;
 use thiserror::Error as ThisError;
 use tokio::sync::mpsc;
 
+pub mod pm5;
+
+pub use pm5::{find_pm5_port, list_pm5_ports, Pm5UsbTransport, UsbPm5, PM5_USB_PID, PM5_USB_VID};
+
 /// Flipper Zero CDC-ACM identity (`furi_hal_usb_cdc.c`).
 pub const USB_VID: u16 = 0x0483;
 pub const USB_PID: u16 = 0x5740;
